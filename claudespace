@@ -191,6 +191,12 @@ cmd_init() {
   tmux set-option -t "$CSPACE_SESSION" set-titles off
   tmux set-option -t "$CSPACE_SESSION" allow-set-title off
 
+  # Keep a pane's slot in the grid when its process exits (e.g. an accidental
+  # Ctrl+D in a shell). The pane goes "dead" instead of collapsing the layout;
+  # 'claudespace balance' then respawns dead shell panes. Window-scoped so it
+  # never leaks to other tmux sessions on the server.
+  tmux set-option -w -t "$CSPACE_SESSION:0" remain-on-exit on
+
   _tag_pane "$CSPACE_SESSION:0.0" "terminal"
 
   echo "Session '$CSPACE_SESSION' created. Use 'claudespace add <name>' to add worktree columns."
@@ -571,64 +577,104 @@ cmd_balance() {
     exit 1
   fi
 
-  # --- Collect all panes in window 0 and categorize by @cspace tag ---
-  # Using parallel arrays (bash 3.2 compatible — no associative arrays)
-  local -a claude_names=() claude_pids=()
-  local -a shell_names=() shell_pids=()
-  local -a other_pids=()
-  while IFS='|' read -r pid tag; do
-    case "$tag" in
-      claude:*)
-        claude_names+=("${tag#claude:}")
-        claude_pids+=("$pid")
-        ;;
-      shell:*)
-        shell_names+=("${tag#shell:}")
-        shell_pids+=("$pid")
-        ;;
-      *)
-        other_pids+=("$pid")
+  local total_panes
+  total_panes=$(tmux list-panes -t "$CSPACE_SESSION:0" 2>/dev/null | wc -l | tr -d ' ')
+  if [[ "${total_panes:-0}" -le 1 ]]; then
+    echo "Nothing to rebalance (only ${total_panes:-0} pane)."
+    return
+  fi
+
+  # --- Adoption pass: rescue untagged panes back into their column ---
+  # When a shell pane is killed (e.g. an accidental Ctrl+D) and the claude pane
+  # is re-split (Ctrl+b ") to restore the column, the new pane has no @cspace
+  # tag. Without this pass, balance treats it — and its now shell-less claude —
+  # as orphans and scatters them to the far right. Here we re-tag any untagged
+  # pane sitting directly below a claude pane in the same column as that column's
+  # shell. Work is column-local (panes grouped by pane_left) so duplicate column
+  # names never cross-wire.
+  local _aleft _atop _apid _atag
+  local _prev_left="" _col_name="" _col_has_shell=0
+  while IFS='|' read -r _aleft _atop _apid _atag; do
+    if [[ "$_aleft" != "$_prev_left" ]]; then
+      _prev_left="$_aleft"; _col_name=""; _col_has_shell=0
+    fi
+    case "$_atag" in
+      claude:*) _col_name="${_atag#claude:}" ;;
+      shell:*)  _col_has_shell=1 ;;
+      "")
+        if [[ -n "$_col_name" && "$_col_has_shell" -eq 0 ]]; then
+          _tag_pane "$_apid" "shell:${_col_name}"
+          _col_has_shell=1
+        fi
         ;;
     esac
-  done < <(tmux list-panes -t "$CSPACE_SESSION:0" -F '#{pane_id}|#{@cspace}')
+  done < <(tmux list-panes -t "$CSPACE_SESSION:0" \
+    -F '#{pane_left}|#{pane_top}|#{pane_id}|#{@cspace}' \
+    | sort -t'|' -k1,1n -k2,2n)
 
-  # --- Build paired columns (claude+shell with matching name) and orphan list ---
+  # --- Categorize panes by @cspace tag (capturing pane_left for column affinity) ---
+  # Using parallel arrays (bash 3.2 compatible — no associative arrays)
+  local -a claude_names=() claude_pids=() claude_lefts=()
+  local -a shell_names=() shell_pids=() shell_lefts=() shell_used=()
+  local -a other_pids=()
+  while IFS='|' read -r pid left tag; do
+    case "$tag" in
+      claude:*)
+        claude_names+=("${tag#claude:}"); claude_pids+=("$pid"); claude_lefts+=("$left") ;;
+      shell:*)
+        shell_names+=("${tag#shell:}"); shell_pids+=("$pid"); shell_lefts+=("$left"); shell_used+=("0") ;;
+      *)
+        other_pids+=("$pid") ;;
+    esac
+  done < <(tmux list-panes -t "$CSPACE_SESSION:0" -F '#{pane_id}|#{pane_left}|#{@cspace}')
+
+  # --- Pair each claude with a shell: prefer same column, then same name, never
+  #     claim a shell twice. A claude with no shell keeps its column (empty shell
+  #     slot); leftover shells and untagged panes become orphans.
   # paired_* arrays are index-aligned: paired_names[i] / paired_cpids[i] / paired_spids[i]
   local -a paired_names=() paired_cpids=() paired_spids=()
   local -a orphan_panes=()
 
   local ci si
   for ci in "${!claude_names[@]}"; do
-    local cname="${claude_names[$ci]}"
-    local matched_spid=""
+    local cname="${claude_names[$ci]}" cleft="${claude_lefts[$ci]}"
+    local matched=-1
+    # 1) Same column AND same name — the normal, unambiguous case.
     for si in "${!shell_names[@]}"; do
-      if [[ "${shell_names[$si]}" == "$cname" ]]; then
-        matched_spid="${shell_pids[$si]}"
-        break
-      fi
+      [[ "${shell_used[$si]}" == "0" ]] || continue
+      [[ "${shell_lefts[$si]}" == "$cleft" && "${shell_names[$si]}" == "$cname" ]] || continue
+      matched=$si; break
     done
-    if [[ -n "$matched_spid" ]]; then
-      paired_names+=("$cname")
-      paired_cpids+=("${claude_pids[$ci]}")
-      paired_spids+=("$matched_spid")
+    # 2) Same name, any column — recovers pairs scattered by next-layout.
+    if [[ "$matched" -lt 0 ]]; then
+      for si in "${!shell_names[@]}"; do
+        [[ "${shell_used[$si]}" == "0" ]] || continue
+        [[ "${shell_names[$si]}" == "$cname" ]] || continue
+        matched=$si; break
+      done
+    fi
+    # 3) Same column, any name — a shell whose label drifted from its column.
+    if [[ "$matched" -lt 0 ]]; then
+      for si in "${!shell_names[@]}"; do
+        [[ "${shell_used[$si]}" == "0" ]] || continue
+        [[ "${shell_lefts[$si]}" == "$cleft" ]] || continue
+        matched=$si; break
+      done
+    fi
+    paired_names+=("$cname")
+    paired_cpids+=("${claude_pids[$ci]}")
+    if [[ "$matched" -ge 0 ]]; then
+      shell_used[$matched]="1"
+      paired_spids+=("${shell_pids[$matched]}")
     else
-      orphan_panes+=("${claude_pids[$ci]}")
+      paired_spids+=("")
     fi
   done
 
-  # Find orphan shell panes (no matching claude)
+  # Unclaimed shells become orphans
   for si in "${!shell_names[@]}"; do
-    local sname="${shell_names[$si]}"
-    local has_claude=""
-    for ci in "${!claude_names[@]}"; do
-      if [[ "${claude_names[$ci]}" == "$sname" ]]; then
-        has_claude=1
-        break
-      fi
-    done
-    if [[ -z "$has_claude" ]]; then
-      orphan_panes+=("${shell_pids[$si]}")
-    fi
+    [[ "${shell_used[$si]}" == "0" ]] || continue
+    orphan_panes+=("${shell_pids[$si]}")
   done
   # Append other_pids to orphans (guard empty array for bash 3.2 + set -u)
   if [[ ${#other_pids[@]} -gt 0 ]]; then
@@ -637,12 +683,6 @@ cmd_balance() {
 
   local total_paired=${#paired_names[@]}
   local total_orphans=${#orphan_panes[@]}
-  local total_panes=$(( total_paired * 2 + total_orphans ))
-
-  if [[ $total_panes -le 1 ]]; then
-    echo "Nothing to rebalance (only $total_panes pane)."
-    return
-  fi
 
   # Sort paired columns by current x position to preserve left-to-right order
   if [[ $total_paired -gt 1 ]]; then
@@ -674,7 +714,8 @@ cmd_balance() {
   # --- Break all non-anchor panes out to temporary windows ---
   local -a break_panes=()
   for i in "${!paired_names[@]}"; do
-    break_panes+=("${paired_cpids[$i]}" "${paired_spids[$i]}")
+    break_panes+=("${paired_cpids[$i]}")
+    [[ -n "${paired_spids[$i]}" ]] && break_panes+=("${paired_spids[$i]}")
   done
   if [[ ${#orphan_panes[@]} -gt 0 ]]; then
     break_panes+=("${orphan_panes[@]}")
@@ -688,12 +729,12 @@ cmd_balance() {
   # --- Rebuild the grid: paired columns, then orphan column on right ---
   if [[ $total_paired -gt 0 ]]; then
     # First paired column: anchor (claude) is already in window 0, join shell below
-    tmux join-pane -v -s "${paired_spids[0]}" -t "$anchor_pane"
+    [[ -n "${paired_spids[0]}" ]] && tmux join-pane -v -s "${paired_spids[0]}" -t "$anchor_pane"
 
     # Additional paired columns: join to the right as full-height columns
     for (( i=1; i<total_paired; i++ )); do
       tmux join-pane -fh -s "${paired_cpids[$i]}" -t "$anchor_pane"
-      tmux join-pane -v -s "${paired_spids[$i]}" -t "${paired_cpids[$i]}"
+      [[ -n "${paired_spids[$i]}" ]] && tmux join-pane -v -s "${paired_spids[$i]}" -t "${paired_cpids[$i]}"
     done
   fi
 
@@ -719,11 +760,55 @@ cmd_balance() {
     tmux set-option -pu -t "${paired_cpids[$i]}" @cspace_shrunk 2>/dev/null || true
   done
 
+  # Any column still missing its shell (claude pane only — e.g. its shell was
+  # killed and never re-split) gets a fresh shell split in below it, in the same
+  # worktree directory. So balance always yields complete two-pane columns and
+  # the user never has to split manually and re-run.
+  local _spid _scwd _newsh
+  for i in "${!paired_cpids[@]}"; do
+    [[ -z "${paired_spids[$i]}" ]] || continue
+    _spid="${paired_cpids[$i]}"
+    _scwd=$(tmux display-message -p -t "$_spid" '#{pane_current_path}' 2>/dev/null || true)
+    if [[ -n "$_scwd" && -d "$_scwd" ]]; then
+      _newsh=$(tmux split-window -v -t "$_spid" -c "$_scwd" -P -F '#{pane_id}' 2>/dev/null || true)
+    else
+      _newsh=$(tmux split-window -v -t "$_spid" -P -F '#{pane_id}' 2>/dev/null || true)
+    fi
+    [[ -n "$_newsh" ]] && _tag_pane "$_newsh" "shell:${paired_names[$i]}"
+  done
+
+  # Respawn any dead shell panes (e.g. Ctrl+D under remain-on-exit) so the
+  # column comes back to life instead of leaving a dead pane in the grid.
+  local _dpid _ddead _dtag _dcwd
+  while IFS='|' read -r _dpid _ddead _dtag; do
+    [[ "$_ddead" == "1" ]] || continue
+    case "$_dtag" in shell:*) ;; *) continue ;; esac
+    _dcwd=$(tmux display-message -p -t "$_dpid" '#{pane_current_path}' 2>/dev/null || true)
+    if [[ -z "$_dcwd" || ! -d "$_dcwd" ]]; then
+      _dcwd="$(worktree_path "${_dtag#shell:}")"
+    fi
+    if [[ -d "$_dcwd" ]]; then
+      tmux respawn-pane -t "$_dpid" -c "$_dcwd" 2>/dev/null || true
+    else
+      tmux respawn-pane -t "$_dpid" 2>/dev/null || true
+    fi
+  done < <(tmux list-panes -t "$CSPACE_SESSION:0" -F '#{pane_id}|#{pane_dead}|#{@cspace}')
+
   _rebalance
 
-  local msg="Rebuilt grid: $total_paired paired column(s)"
+  local msg="Rebuilt grid: $total_paired column(s)"
   [[ $total_orphans -gt 0 ]] && msg+=", $total_orphans orphan pane(s) on right"
   echo "$msg."
+
+  # Warn about duplicate column names — they make name-based commands ambiguous.
+  if [[ $total_paired -gt 0 ]]; then
+    local _dups
+    _dups=$(printf '%s\n' "${paired_names[@]}" | sort | uniq -d | grep -v '^$' || true)
+    if [[ -n "$_dups" ]]; then
+      echo "Warning: duplicate column name(s): $(echo "$_dups" | tr '\n' ' ')" >&2
+      echo "  hide/delete/connect are ambiguous for these; use 'claudespace rename' to fix." >&2
+    fi
+  fi
 }
 
 cmd_shrink() {
