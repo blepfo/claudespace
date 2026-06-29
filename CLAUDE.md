@@ -24,6 +24,10 @@ The script is organized into three sections:
 
 This produces the correct column layout regardless of how many columns exist.
 
+**Self-healing `balance`:** `cmd_balance` rebuilds the grid defensively rather than trusting tags alone. It (1) runs an *adoption pass* that re-tags any untagged pane sitting directly below a claude pane (in the same `pane_left` column) as that column's shell — this rescues panes the user split in by hand after an accidental `Ctrl+D`; (2) pairs each claude with a shell by **column position first, then name, never claiming a shell twice** — robust to duplicate column names and to `next-layout` scrambling; (3) **recreates a missing shell** by splitting the claude pane when a column has none; and (4) **respawns dead shell panes**. Pairing by name alone (the old approach) cross-wired duplicate names and scattered untagged panes to the far right.
+
+**`remain-on-exit`:** `cmd_init` sets `remain-on-exit on` (window-scoped, so it never leaks to other tmux sessions on the server). When a pane's process exits — e.g. an accidental `Ctrl+D` in a shell — the pane goes "dead" but keeps its slot in the grid instead of collapsing the layout; `balance` then respawns dead shell panes. The recommended `.tmux.conf` also unbinds `prefix + Space` (`next-layout`), the other common way to scramble the grid.
+
 **Worktree location:** Defaults to `~/.claude-worktrees/<repo>/` to match Claude Desktop's convention, so worktrees appear in both tools.
 
 **`.worktreeinclude`:** Copies gitignored files (`.env`, `local_data/`, etc.) into new worktrees, replicating Claude Desktop behavior.

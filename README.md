@@ -142,13 +142,31 @@ The bridge is fully optional — if it's not running, everything else works norm
 ### Other commands
 
 ```bash
-claudespace balance     # Resize panes to equal grid
+claudespace balance     # Rebuild the column grid (self-healing)
 claudespace list        # Show active columns
 claudespace attach      # Reattach to the session
 claudespace kill        # Kill the tmux session
 ```
 
 Running `add`, `hide`, `delete`, or `deploy` without a name shows available worktrees as suggestions.
+
+### Recovering a messed-up grid
+
+`claudespace balance` rebuilds the grid into clean `claude`-on-top / `shell`-on-bottom
+columns and is the one command to run whenever the layout gets disturbed. It:
+
+- **Adopts manually-created panes** — if you accidentally close a shell (e.g. `Ctrl+D`)
+  and split a new pane in with `prefix + "`, balance recognizes it as that column's shell.
+- **Recreates missing shells** — a column left with only its `claude` pane gets a fresh
+  shell split in below it, so you never have to split-then-rebalance by hand.
+- **Pairs by column then name** — robust to duplicate column names and to tmux layouts
+  that scatter panes (it warns if two columns share a name).
+- **Respawns dead panes** — with `remain-on-exit` on (set by `init`), an accidental
+  `Ctrl+D` leaves the shell pane as a recoverable "dead" placeholder instead of collapsing
+  the layout; balance brings it back to life.
+
+The recommended `.tmux.conf` also unbinds `prefix + Space` (tmux's `next-layout`), which
+otherwise scrambles the grid and is easy to hit by accident.
 
 ## .worktreeinclude
 
