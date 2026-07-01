@@ -567,6 +567,16 @@ cmd_kill() {
     echo "No session found." >&2
     exit 1
   fi
+
+  # Killing the session tears down every claude/shell pane at once, so confirm first.
+  local pane_count
+  pane_count=$(tmux list-panes -s -t "$CSPACE_SESSION" 2>/dev/null | wc -l | tr -d ' ')
+  read -rp "There are ${pane_count:-0} active claude/terminal panes. Are you sure you want to exit them all? [y/N] " confirm
+  if [[ ! "$confirm" =~ ^[Yy]$ ]]; then
+    echo "Cancelled."
+    return
+  fi
+
   tmux kill-session -t "$CSPACE_SESSION"
   echo "Session '$CSPACE_SESSION' killed."
 }
@@ -1308,7 +1318,7 @@ Usage:
   claudespace balance               Rebuild the column grid layout (pairs claude+shell, orphans on right)
   claudespace list                  List active worktree columns
   claudespace attach                Attach to the session
-  claudespace kill                  Kill the tmux session
+  claudespace kill                  Kill the tmux session (prompts y/N)
   claudespace slack [start|stop]    Start/stop the Slack bridge server
   claudespace connect [name...]     Reconnect columns to Slack bridge threads
   claudespace completions           Output bash completion script
